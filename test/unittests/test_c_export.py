@@ -405,7 +405,8 @@ def _c_header_lookup(
         k, row = pairs[mid]
         if k == key:
             if quantize:
-                return row.astype(np.float32) / 255.0
+                weights = row.astype(np.float32) ** 2
+                return weights / weights.sum()
             return row
         elif k < key:
             lo = mid + 1

@@ -53,7 +53,7 @@ markovonnx export model.hmm.json --format hmm-c -o hmm_model.h --progmem
 #define MARKOV_ORDER       1
 #define MARKOV_SPARSE_ROWS 76
 
-static const char* MARKOV_VOCAB[MARKOV_VOCAB_SIZE] = { "<UNK>", "a", "b", ... };
+static const char* const MARKOV_VOCAB[MARKOV_VOCAB_SIZE] = { "<UNK>", "a", "b", ... };
 static const uint64_t MARKOV_KEYS[MARKOV_SPARSE_ROWS] = { ... };   // sorted
 static const uint8_t  MARKOV_PROBS[MARKOV_SPARSE_ROWS][MARKOV_VOCAB_SIZE] = { ... };
 
@@ -90,6 +90,8 @@ void loop() {
 
 For order *N*, each token ID occupies 16 bits in a `uint64_t`:
 
+The key holds at most 4 tokens. The export raises `ValueError` for order 5 and above.
+
 | Order | Bits used | Max vocab |
 |-------|-----------|-----------|
 | 1 | 16 | 65 535 |
@@ -110,10 +112,12 @@ uint64_t key = ((uint64_t)prev_id << 16) | (uint64_t)curr_id;
 
 | Parameter | Default | Effect |
 |-----------|---------|--------|
-| `quantize` | `True` | `uint8_t` probs (4× smaller); within 1/255 of float32 |
+| `quantize` | `True` | `uint8_t` entries (4× smaller). An entry is the square root of a probability, scaled so that the largest of the row is 255. A probability is the square of its entry divided by the sum of the squares of the row |
 | `progmem` | `False` | Adds `__attribute__((section(".rodata")))` to all arrays |
 
-Raises `ValueError` if vocab size exceeds 65 535.
+The header holds the smoothing that the chain uses in Python, Kneser-Ney or Laplace.
+
+Raises `ValueError` if the order exceeds 4 or the vocab size exceeds 65 535.
 
 ## HMM + Viterbi export
 
@@ -235,8 +239,10 @@ markovonnx size-report model.hmm.json --format hmm --progmem
 
 ## PlatformIO project generation
 
+`markovonnx export` reads a `.markov` archive or a `MarkovChain.save()` JSON file.
+
 ```bash
-markovonnx export model.json --format markov-c -o model.h --platformio
+markovonnx export model.markov --format markov-c -o model.h --platformio
 ```
 
 Creates `platformio.ini` and `src/main.cpp` next to `model.h`. The sketch compiles with PlatformIO `pio run`.

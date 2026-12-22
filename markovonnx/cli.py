@@ -2,6 +2,8 @@
 
 import argparse
 import sys
+import tempfile
+import zipfile
 
 from markovonnx.version import __version__
 
@@ -64,7 +66,8 @@ def cmd_export(args: argparse.Namespace) -> None:
     """Export a saved model to a C header file.
 
     Accepts:
-      - ``markov-c``: a JSON file saved via ``MarkovChain.save()``
+      - ``markov-c``: a ``.markov`` archive, or a JSON file saved via
+        ``MarkovChain.save()``
       - ``hmm-c``:    a JSON file saved via ``HiddenMarkovModel.save()``
 
     To export directly after training without a separate save step, use
@@ -81,7 +84,13 @@ def cmd_export(args: argparse.Namespace) -> None:
     if fmt == "markov-c":
         from markovonnx.c_export import export_markov_c_header
         from markovonnx.markov import MarkovChain
-        mc = MarkovChain.load(src)
+        if zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as zf, tempfile.TemporaryDirectory() as tmp:
+                if "chain.json" not in zf.namelist():
+                    sys.exit(f"{src} has no chain.json (no counts to export). Train it again.")
+                mc = MarkovChain.load(zf.extract("chain.json", tmp))
+        else:
+            mc = MarkovChain.load(src)
         export_markov_c_header(mc, out, quantize=not no_quantize, progmem=progmem)
         print(f"C header written: {out}")
         if platformio:

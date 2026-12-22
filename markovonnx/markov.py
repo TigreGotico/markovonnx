@@ -314,7 +314,7 @@ class MarkovChain:
     # -- Serialization --------------------------------------------------------
 
     def save(self, path: str) -> None:
-        """Save trained MarkovChain to a JSON file.
+        """Save trained MarkovChain, with all backoff levels, to a JSON file.
 
         Args:
             path: Destination file path.
@@ -322,6 +322,12 @@ class MarkovChain:
         import json
         from pathlib import Path as _Path
         _Path(path).parent.mkdir(parents=True, exist_ok=True)
+        data = {"vocab": self.vocab.to_dict(), **self._to_dict()}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def _to_dict(self) -> dict:
+        """This level and, under ``"lower"``, the levels below it."""
         data: dict = {
             "order": self.order,
             "smoothing": self.smoothing,
@@ -330,22 +336,11 @@ class MarkovChain:
             "kn_d1": self._kn_d1,
             "kn_d2": self._kn_d2,
             "kn_d3": self._kn_d3,
-            "vocab": self.vocab.to_dict(),
             "counts": {str(k): v.tolist() for k, v in self._counts.items()},
         }
         if self._lower is not None:
-            data["lower"] = {
-                "order": self._lower.order,
-                "smoothing": self._lower.smoothing,
-                "backoff": self._lower.backoff,
-                "kneser_ney": self._lower.kneser_ney,
-                "kn_d1": self._lower._kn_d1,
-                "kn_d2": self._lower._kn_d2,
-                "kn_d3": self._lower._kn_d3,
-                "counts": {str(k): v.tolist() for k, v in self._lower._counts.items()},
-            }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+            data["lower"] = self._lower._to_dict()
+        return data
 
     @classmethod
     def load(cls, path: str) -> "MarkovChain":
@@ -360,7 +355,10 @@ class MarkovChain:
         import json
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        vocab = Vocabulary.from_dict(data["vocab"])
+        return cls._from_dict(data, Vocabulary.from_dict(data["vocab"]))
+
+    @classmethod
+    def _from_dict(cls, data: dict, vocab: Vocabulary) -> "MarkovChain":
         mc = cls(
             order=data["order"],
             vocab=vocab,
@@ -374,18 +372,5 @@ class MarkovChain:
         mc._kn_discount = (mc._kn_d1 + mc._kn_d2 + mc._kn_d3) / 3.0
         mc._counts = {int(k): np.array(v, dtype=np.float32) for k, v in data["counts"].items()}
         if "lower" in data:
-            lower_data = data["lower"]
-            lower = cls(
-                order=lower_data["order"],
-                vocab=vocab,
-                smoothing=lower_data["smoothing"],
-                backoff=lower_data.get("backoff", True),
-                kneser_ney=lower_data.get("kneser_ney", False),
-            )
-            lower._kn_d1 = lower_data.get("kn_d1", 0.75)
-            lower._kn_d2 = lower_data.get("kn_d2", 0.75)
-            lower._kn_d3 = lower_data.get("kn_d3", 0.75)
-            lower._kn_discount = (lower._kn_d1 + lower._kn_d2 + lower._kn_d3) / 3.0
-            lower._counts = {int(k): np.array(v, dtype=np.float32) for k, v in lower_data["counts"].items()}
-            mc._lower = lower
+            mc._lower = cls._from_dict(data["lower"], vocab)
         return mc

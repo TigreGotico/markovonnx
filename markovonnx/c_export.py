@@ -22,6 +22,12 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+# Layout of the uint64_t context key: one fixed-width slot per token id.
+_KEY_BITS = 64
+_TOKEN_BITS = 16
+_MAX_ORDER = _KEY_BITS // _TOKEN_BITS
+_MAX_VOCAB = (1 << _TOKEN_BITS) - 1
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -51,26 +57,35 @@ def export_markov_c_header(
     ``markov_sample_backoff()`` tries levels from highest to lowest order.
 
     Context packing: for order *N*, token IDs are packed into a single
-    ``uint64_t`` by shifting each ID by 16 bits.  Supports vocabularies up to
-    65 535 tokens.
+    ``uint64_t`` by shifting each ID by 16 bits.  Supports orders up to 4 and
+    vocabularies up to 65 535 tokens.
 
     Args:
         chain: Trained :class:`~markovonnx.markov.MarkovChain`.
         path: Destination ``.h`` file path.
-        quantize: If ``True`` (default), store probabilities as ``uint8_t``
-            (multiply by 255, round). Four times smaller than float32.
-            Precision is adequate for multinomial sampling.
+        quantize: If ``True`` (default), store each probability as the
+            ``uint8_t`` square root of its ratio to the largest one of the row.
+            A probability is the square of its entry divided by the sum of the
+            squares of the row. Four times smaller than float32.
         progmem: If ``True``, annotate arrays with
             ``__attribute__((section(".rodata")))`` for Arduino/ESP32 SDK
             placement in flash memory.
+
+    Raises:
+        ValueError: If the order or the vocabulary size does not fit the key.
     """
     vocab = chain.vocab
     V = vocab.size
     order = chain.order
 
-    if V > 65535:
+    if order > _MAX_ORDER:
         raise ValueError(
-            f"Vocabulary size {V} exceeds uint16_t range (65535). "
+            f"Order {order} does not fit the {_KEY_BITS}-bit context key "
+            f"(max order {_MAX_ORDER}). Train a lower order."
+        )
+    if V > _MAX_VOCAB:
+        raise ValueError(
+            f"Vocabulary size {V} exceeds uint16_t range ({_MAX_VOCAB}). "
             "Reduce max_vocab before exporting."
         )
 
@@ -98,7 +113,7 @@ def export_markov_c_header(
 def _pack_key(ctx_ids: List[int], order: int) -> int:
     """Pack up to *order* token IDs into a single uint64_t key.
 
-    Each slot occupies 16 bits.  Supports vocab size < 65535.
+    Each slot occupies 16 bits.
 
     Args:
         ctx_ids: List of token IDs for the context (length == order).
@@ -109,7 +124,7 @@ def _pack_key(ctx_ids: List[int], order: int) -> int:
     """
     key = 0
     for tok_id in ctx_ids[-order:]:
-        key = (key << 16) | (tok_id & 0xFFFF)
+        key = (key << _TOKEN_BITS) | (tok_id & _MAX_VOCAB)
     return key
 
 
@@ -139,8 +154,8 @@ def _collect_rows(
 ) -> List[Tuple[int, np.ndarray]]:
     """Build sorted (packed_key, probability_row) pairs from chain._counts.
 
-    Normalises raw counts with Laplace smoothing, optionally quantises to
-    uint8, and sorts by packed key for binary search.
+    Smooths the counts as the chain does in Python (Kneser-Ney or Laplace),
+    optionally quantises to uint8, and sorts by packed key for binary search.
 
     Args:
         chain: Trained MarkovChain.
@@ -158,14 +173,14 @@ def _collect_rows(
     for ci, counts in chain._counts.items():
         ctx_ids = _ctx_ids_from_index(ci, order, V)
         key = _pack_key(ctx_ids, order)
-        probs = (counts + smoothing) / (counts.sum() + smoothing * V)
+        if chain.kneser_ney:
+            probs = chain._kn_probs(counts)
+        else:
+            probs = (counts + smoothing) / (counts.sum() + smoothing * V)
         if quantize:
-            row = np.clip(np.round(probs * 255.0), 0, 255).astype(np.uint8)
-            # Guard: if all entries round to 0 (can happen for large uniform
-            # distributions), ensure at least one entry is non-zero so that
-            # markov_sample() can always satisfy r < cum.
-            if row.sum() == 0:
-                row[probs.argmax()] = 1
+            # The square root keeps small probabilities apart from zero: the
+            # smallest step is (1/255)**2 of the largest probability of the row.
+            row = np.round(np.sqrt(probs / probs.max()) * 255.0).astype(np.uint8)
         else:
             row = probs.astype(np.float32)
         pairs.append((key, row))
@@ -270,8 +285,20 @@ def _render_header(
     keys_str = _fmt_keys(pairs)
     probs_str = _fmt_probs_uint8(pairs) if quantize else _fmt_probs_float(pairs)
 
-    lookup_scale = "/ 255.0f" if quantize else ""
-    prob_cast = f"(float)row[i] {lookup_scale}" if quantize else "row[i]"
+    if quantize:
+        cdf_walk = """  uint32_t total = 0, cum = 0;
+  for (int i = 0; i < MARKOV_VOCAB_SIZE; i++) total += (uint32_t)row[i] * row[i];
+  float target = r * (float)total;
+  for (int i = 0; i < MARKOV_VOCAB_SIZE; i++) {
+    cum += (uint32_t)row[i] * row[i];
+    if (target < (float)cum) return i;
+  }"""
+    else:
+        cdf_walk = """  float cum = 0.0f;
+  for (int i = 0; i < MARKOV_VOCAB_SIZE; i++) {
+    cum += row[i];
+    if (r < cum) return i;
+  }"""
 
     has_backoff = len(backoff_levels) > 0
     has_backoff_str = str(has_backoff).lower()
@@ -285,7 +312,7 @@ def _render_header(
 #define MARKOV_ORDER       {order}
 #define MARKOV_SPARSE_ROWS {n_rows}
 
-static const char*{prog_attr} MARKOV_VOCAB[MARKOV_VOCAB_SIZE] = {{ {vocab_str} }};
+static const char* const{prog_attr} MARKOV_VOCAB[MARKOV_VOCAB_SIZE] = {{ {vocab_str} }};
 
 static const uint64_t{prog_attr} MARKOV_KEYS[MARKOV_SPARSE_ROWS] = {{
   {keys_str}
@@ -308,16 +335,10 @@ static inline const {prob_type}* markov_lookup(uint64_t key) {{
 }}
 
 // CDF walk: r must be uniform in [0, 1). Returns token id in [0, MARKOV_VOCAB_SIZE).
-// Falls back to MARKOV_VOCAB_SIZE-1 if row is NULL or CDF doesn't reach 1.
-// Guarantee: exported rows always have at least one non-zero entry so the loop
-// will terminate early for any r < 1.0.
+// Returns token 0 if row is NULL. The weight of a uint8 entry is its square.
 static inline int markov_sample(const {prob_type}* row, float r) {{
   if (!row) return 0;
-  float cum = 0.0f;
-  for (int i = 0; i < MARKOV_VOCAB_SIZE; i++) {{
-    cum += {prob_cast};
-    if (r < cum) return i;
-  }}
+{cdf_walk}
   return MARKOV_VOCAB_SIZE - 1;
 }}
 """
@@ -510,8 +531,8 @@ def _render_hmm_header(
 #define HMM_N_STATES  {S}
 #define HMM_OBS_SIZE  {O}
 
-static const char*{prog_attr} HMM_OBS_VOCAB[HMM_OBS_SIZE] = {{ {obs_str} }};
-static const char*{prog_attr} HMM_STATE_VOCAB[HMM_N_STATES] = {{ {state_str} }};
+static const char* const{prog_attr} HMM_OBS_VOCAB[HMM_OBS_SIZE] = {{ {obs_str} }};
+static const char* const{prog_attr} HMM_STATE_VOCAB[HMM_N_STATES] = {{ {state_str} }};
 
 // Pre-computed log-probabilities (natural log, float32).
 // Using log-domain avoids logf() calls inside the Viterbi inner loop.
