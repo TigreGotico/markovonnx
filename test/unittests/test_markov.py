@@ -197,3 +197,106 @@ class TestMarkovChain:
         mc = MarkovChain(order=1, vocab=vocab, kneser_ney=True)
         mc.fit_streaming(path, tokenize_fn=char_tokenize)
         assert 0 < mc._kn_discount < 1.0
+
+
+class TestFitStreamingBackoff:
+    def test_fit_streaming_creates_lower(self, tmp_path) -> None:
+        """fit_streaming with backoff=True populates _lower chain."""
+        import tempfile
+        from markovonnx.tokenizers import char_tokenize
+        corpus = tmp_path / "corpus.txt"
+        corpus.write_text("abcabc\nbbbccc\n")
+        vocab = Vocabulary()
+        vocab.build_streaming(str(corpus), tokenize_fn=char_tokenize)
+        mc = MarkovChain(order=2, vocab=vocab, backoff=True)
+        mc.fit_streaming(str(corpus), tokenize_fn=char_tokenize)
+        assert mc._lower is not None
+        assert mc._lower.order == 1
+        assert len(mc._lower._counts) > 0
+
+    def test_fit_streaming_backoff_lower_trained(self, tmp_path) -> None:
+        """Lower-order chain trained during streaming has correct order."""
+        from markovonnx.tokenizers import char_tokenize
+        corpus = tmp_path / "corpus.txt"
+        corpus.write_text("abcabc\nbbbccc\n")
+        vocab = Vocabulary()
+        vocab.build_streaming(str(corpus), tokenize_fn=char_tokenize)
+        mc = MarkovChain(order=3, vocab=vocab, backoff=True)
+        mc.fit_streaming(str(corpus), tokenize_fn=char_tokenize)
+        assert mc._lower is not None
+        assert mc._lower.order == 2
+        assert mc._lower._lower is not None
+        assert mc._lower._lower.order == 1
+
+    def test_fit_streaming_no_backoff_no_lower(self, tmp_path) -> None:
+        """fit_streaming without backoff leaves _lower as None."""
+        from markovonnx.tokenizers import char_tokenize
+        corpus = tmp_path / "corpus.txt"
+        corpus.write_text("abcabc\n")
+        vocab = Vocabulary()
+        vocab.build_streaming(str(corpus), tokenize_fn=char_tokenize)
+        mc = MarkovChain(order=2, vocab=vocab, backoff=False)
+        mc.fit_streaming(str(corpus), tokenize_fn=char_tokenize)
+        assert mc._lower is None
+
+    def test_fit_streaming_backoff_sample_uses_lower(self, tmp_path) -> None:
+        """Backoff chain is used for unseen contexts after streaming fit."""
+        from markovonnx.tokenizers import char_tokenize
+        corpus = tmp_path / "corpus.txt"
+        corpus.write_text("abcabc\nbbbccc\n")
+        vocab = Vocabulary()
+        vocab.build_streaming(str(corpus), tokenize_fn=char_tokenize)
+        mc = MarkovChain(order=2, vocab=vocab, backoff=True)
+        mc.fit_streaming(str(corpus), tokenize_fn=char_tokenize)
+        # Should not raise even for unseen 2-gram context
+        result = mc.sample(["z", "z"])
+        assert result in vocab.id2tok
+
+
+
+class TestPredictProbs:
+    def test_predict_probs_sums_to_one(self) -> None:
+        """predict_probs returns a probability vector summing to ~1."""
+        import numpy as np
+        from markovonnx.markov import MarkovChain
+        from markovonnx.vocabulary import Vocabulary
+
+        vocab = Vocabulary()
+        seqs = [["a", "b", "c", "a", "b"]] * 10
+        vocab.build_from_sequences(seqs)
+        mc = MarkovChain(order=1, vocab=vocab)
+        mc.fit(seqs)
+
+        probs = mc.predict_probs(["a"])
+        assert probs.shape == (vocab.size,)
+        assert abs(probs.sum() - 1.0) < 1e-5
+
+    def test_predict_probs_matches_get_probs(self) -> None:
+        """predict_probs is identical to _get_probs."""
+        import numpy as np
+        from markovonnx.markov import MarkovChain
+        from markovonnx.vocabulary import Vocabulary
+
+        vocab = Vocabulary()
+        seqs = [["a", "b", "c"]] * 5
+        vocab.build_from_sequences(seqs)
+        mc = MarkovChain(order=1, vocab=vocab)
+        mc.fit(seqs)
+
+        ctx = ["a"]
+        np.testing.assert_array_equal(mc.predict_probs(ctx), mc._get_probs(ctx))
+
+    def test_predict_probs_backoff(self) -> None:
+        """predict_probs falls back to lower-order model for unseen context."""
+        from markovonnx.markov import MarkovChain
+        from markovonnx.vocabulary import Vocabulary
+
+        vocab = Vocabulary()
+        seqs = [["a", "b", "c", "a"]] * 10
+        vocab.build_from_sequences(seqs)
+        mc = MarkovChain(order=2, vocab=vocab, backoff=True)
+        mc.fit(seqs)
+
+        # "z" is in vocab? No — use known tokens, but unseen 2-gram context
+        probs = mc.predict_probs(["c", "c"])  # unseen 2-gram
+        assert abs(probs.sum() - 1.0) < 1e-5
