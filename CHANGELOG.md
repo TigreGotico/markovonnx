@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0a1](https://github.com/TigreGotico/markovonnx/tree/1.1.0a1) (2026-12-22)
+
+[Full Changelog](https://github.com/TigreGotico/markovonnx/compare/1.0.2a3...1.1.0a1)
+
+**Merged pull requests:**
+
+- feat: Implement C99 header export for ESP32 embedded targets [\#2](https://github.com/TigreGotico/markovonnx/pull/2) ([JarbasAl](https://github.com/JarbasAl))
+
 ## [1.0.2a3](https://github.com/TigreGotico/markovonnx/tree/1.0.2a3) (2026-11-28)
 
 [Full Changelog](https://github.com/TigreGotico/markovonnx/compare/1.0.2a2...1.0.2a3)
