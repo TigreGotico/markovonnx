@@ -61,7 +61,7 @@ Use `markovonnx train-hmm corpus.txt --unsupervised [--n-iter 10]`. The corpus m
 Pass `--max-bytes N` to `markovonnx size-report`. The command exits with code 1 if the estimated C header size exceeds N bytes, enabling automated CI gates on model size budgets.
 
 ## Do .markov archives preserve the backoff chain for C export?
-Yes — as of v0.5.0, `save_markov_archive` embeds `chain.json` with all counts and `_lower` backoff levels. `load_markov_archive` returns a `"chain"` key with the reconstructed `MarkovChain`, which can be passed directly to `export_markov_c_header`.
+Yes. `save_markov_archive` embeds `chain.json` with all counts and `_lower` backoff levels. `load_markov_archive` returns a `"chain"` key with the reconstructed `MarkovChain`, which can be passed directly to `export_markov_c_header`.
 
 ## Does `--backoff` work with streaming training?
 Yes — `fit_streaming` now recursively trains lower-order models (one extra pass per order level). Before v0.4.1, `--backoff` was silently ignored when streaming; only `fit()` built the lower chain.
