@@ -153,6 +153,15 @@ class MarkovChain:
             f"Streaming fit done: {n:,} sequences, "
             f"{len(self._counts):,} contexts  ({time.time() - t0:.1f}s)"
         )
+        if self.backoff and self.order > 1:
+            self._lower = MarkovChain(
+                order=self.order - 1,
+                vocab=self.vocab,
+                smoothing=self.smoothing,
+                backoff=True,
+                kneser_ney=self.kneser_ney,
+            )
+            self._lower.fit_streaming(path, tokenize_fn, max_lines)
 
     # -- Dense matrix (needed for ONNX export) --------------------------------
 
@@ -240,6 +249,22 @@ class MarkovChain:
         discount_mass = float(np.sum(np.minimum(discounts, row))) / total
         return discounted + discount_mass * (1.0 / V)
 
+    # -- Public probability API -----------------------------------------------
+
+    def predict_probs(self, context: List) -> np.ndarray:
+        """Return smoothed probability vector for *context*.
+
+        Public wrapper around :meth:`_get_probs`.  Applies backoff to
+        lower-order models for unseen contexts when *backoff* was enabled.
+
+        Args:
+            context: Token sequence (at least *order* tokens long).
+
+        Returns:
+            Float32 array of shape ``(vocab_size,)`` summing to 1.
+        """
+        return self._get_probs(context)
+
     # -- Sampling -------------------------------------------------------------
 
     def sample(self, context: List, temperature: float = 1.0) -> object:
@@ -289,7 +314,7 @@ class MarkovChain:
     # -- Serialization --------------------------------------------------------
 
     def save(self, path: str) -> None:
-        """Save trained MarkovChain to a JSON file.
+        """Save trained MarkovChain, with all backoff levels, to a JSON file.
 
         Args:
             path: Destination file path.
@@ -297,7 +322,13 @@ class MarkovChain:
         import json
         from pathlib import Path as _Path
         _Path(path).parent.mkdir(parents=True, exist_ok=True)
-        data = {
+        data = {"vocab": self.vocab.to_dict(), **self._to_dict()}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def _to_dict(self) -> dict:
+        """This level and, under ``"lower"``, the levels below it."""
+        data: dict = {
             "order": self.order,
             "smoothing": self.smoothing,
             "backoff": self.backoff,
@@ -305,11 +336,11 @@ class MarkovChain:
             "kn_d1": self._kn_d1,
             "kn_d2": self._kn_d2,
             "kn_d3": self._kn_d3,
-            "vocab": self.vocab.to_dict(),
             "counts": {str(k): v.tolist() for k, v in self._counts.items()},
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        if self._lower is not None:
+            data["lower"] = self._lower._to_dict()
+        return data
 
     @classmethod
     def load(cls, path: str) -> "MarkovChain":
@@ -324,7 +355,10 @@ class MarkovChain:
         import json
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        vocab = Vocabulary.from_dict(data["vocab"])
+        return cls._from_dict(data, Vocabulary.from_dict(data["vocab"]))
+
+    @classmethod
+    def _from_dict(cls, data: dict, vocab: Vocabulary) -> "MarkovChain":
         mc = cls(
             order=data["order"],
             vocab=vocab,
@@ -337,4 +371,6 @@ class MarkovChain:
         mc._kn_d3 = data.get("kn_d3", 0.75)
         mc._kn_discount = (mc._kn_d1 + mc._kn_d2 + mc._kn_d3) / 3.0
         mc._counts = {int(k): np.array(v, dtype=np.float32) for k, v in data["counts"].items()}
+        if "lower" in data:
+            mc._lower = cls._from_dict(data["lower"], vocab)
         return mc
